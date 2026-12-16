@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.media3.common.Player
 import com.music.streamx.data.DebugLog as Log
 import com.music.streamx.data.listentogether.ListenTogether
+import com.music.streamx.data.listentogether.PartyPlayback
 import com.music.streamx.data.listentogether.PartyTrack
 import com.music.streamx.data.listentogether.partyQueueIndexOf
 import com.music.streamx.data.model.QueueTier
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -93,6 +95,8 @@ class PartySync(
     private val jobs = mutableListOf<Job>()
     private var publishJob: Job? = null
     private var startJob: Job? = null
+    private var loadJob: Job? = null
+    private var scheduledStartAnchorMs = Long.MIN_VALUE
 
     /**
      * Until when [reconcile] should keep its hands off.
@@ -239,6 +243,10 @@ class PartySync(
         jobs.clear()
         publishJob?.cancel()
         startJob?.cancel()
+        scheduledStartAnchorMs = Long.MIN_VALUE
+        loadJob?.cancel()
+        loadJob = null
+        loadingVideoId = null
     }
 
     /**
@@ -329,6 +337,7 @@ class PartySync(
             focusLost = true
             deferredPlayPending = false
             startJob?.cancel()
+            scheduledStartAnchorMs = Long.MIN_VALUE
         }
     }
 
@@ -472,7 +481,11 @@ class PartySync(
     private fun reconcile() {
         val party = ListenTogether.state.value
         if (!party.inParty) {
+            loadJob?.cancel()
+            loadJob = null
             loadingVideoId = null
+            startJob?.cancel()
+            scheduledStartAnchorMs = Long.MIN_VALUE
             focusLost = false
             rejoining = false
             // Nothing is going to schedule a start now, so a resume still
@@ -537,6 +550,8 @@ class PartySync(
 
         if (!target.isPlaying) {
             deferredPlayPending = false
+            startJob?.cancel()
+            scheduledStartAnchorMs = Long.MIN_VALUE
             if (exo.playWhenReady) exo.pause()
             // Held where the party paused it, so that everybody resumes from the
             // same place rather than from wherever their own playhead stopped.
@@ -567,16 +582,21 @@ class PartySync(
                 // The party's resume is scheduled, not immediate. Wake up for
                 // it rather than waiting for the next tick, which could be most
                 // of a tick late — and late is what this is here to avoid.
-                startJob?.cancel()
-                startJob = scope.launch {
-                    delay(wait)
-                    reconcile()
+                if (startJob?.isActive != true || scheduledStartAnchorMs != target.anchorMs) {
+                    startJob?.cancel()
+                    scheduledStartAnchorMs = target.anchorMs
+                    startJob = scope.launch {
+                        delay(wait)
+                        scheduledStartAnchorMs = Long.MIN_VALUE
+                        reconcile()
+                    }
                 }
                 return
             }
             if (want != null) exo.seekTo(want)
             deferredPlayPending = false
             startJob?.cancel()
+            scheduledStartAnchorMs = Long.MIN_VALUE
             exo.play()
             alignedSeq = target.seq
             return
@@ -594,7 +614,7 @@ class PartySync(
         // Only a settled player can be measured. While it is buffering,
         // `currentPosition` is where it will resume rather than where it is, so
         // the party runs on and this reads as drift that is not there.
-        if (exo.playbackState != Player.STATE_READY) {
+        if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_BUFFERING) {
             driftStrikes = 0
             return
         }
@@ -608,23 +628,15 @@ class PartySync(
         // However, if target.seq changed without any change to the playback anchor,
         // position, track, or playing state (e.g. queue operations or metadata updates),
         // we must not force an audible seek flush.
-        if (target.seq != alignedSeq) {
-            val isPlaybackAnchorChanged = lastAnchorMs != target.anchorMs ||
-                lastPositionMs != target.positionMs ||
-                lastTrackId != track.videoId ||
-                lastIsPlaying != target.isPlaying
-
-            alignedSeq = target.seq
-            lastAnchorMs = target.anchorMs
-            lastPositionMs = target.positionMs
-            lastTrackId = track.videoId
-            lastIsPlaying = target.isPlaying
-
-            if (isPlaybackAnchorChanged && abs(drift) > ALIGN_TOLERANCE_MS) {
-                Log.i(TAG, "aligning ${drift}ms onto party control ${target.seq}")
-                exo.seekTo(want)
-                return
-            }
+        if (consumeControlAlignmentNeeded(target, track) && abs(drift) > ALIGN_TOLERANCE_MS) {
+            Log.i(TAG, "aligning ${drift}ms onto party control ${target.seq}")
+            exo.seekTo(want)
+            if (exo.playbackState == Player.STATE_ENDED) exo.play()
+            return
+        }
+        if (exo.playbackState == Player.STATE_ENDED) {
+            driftStrikes = 0
+            return
         }
         if (abs(drift) <= DRIFT_LIMIT_MS) {
             driftStrikes = 0
@@ -650,6 +662,20 @@ class PartySync(
         exo.seekTo(want)
     }
 
+    private fun consumeControlAlignmentNeeded(target: PartyPlayback, track: PartyTrack): Boolean {
+        if (target.seq == alignedSeq) return false
+        val isPlaybackAnchorChanged = lastAnchorMs != target.anchorMs ||
+            lastPositionMs != target.positionMs ||
+            lastTrackId != track.videoId ||
+            lastIsPlaying != target.isPlaying
+        alignedSeq = target.seq
+        lastAnchorMs = target.anchorMs
+        lastPositionMs = target.positionMs
+        lastTrackId = track.videoId
+        lastIsPlaying = target.isPlaying
+        return isPlaybackAnchorChanged
+    }
+
     /**
      * Puts the party's running order on this player and starts at its position.
      *
@@ -660,59 +686,63 @@ class PartySync(
      */
     private fun load(party: ListenTogether.State) {
         val track = party.playback.track ?: return
-        if (loadingVideoId == track.videoId) return
+        if (loadingVideoId == track.videoId && loadJob?.isActive == true) return
+        loadJob?.cancel()
         loadingVideoId = track.videoId
 
-        scope.launch {
-            // The queue is only usable if the track is actually in it. It may
-            // not be: the queue and the track are two controls, and between them
-            // the party holds a new running order with the old song still
-            // current. `indexOfFirst(...).coerceAtLeast(0)` turned that
-            // not-found into index 0 and played whatever happened to be first —
-            // a different song entirely, with nothing on screen to explain it.
-            // Falling back to the track alone is always right; falling back to
-            // position zero never is.
-            val partyQueue = party.queue.items
-            val index = partyQueueIndexOf(party.queue, party.playback, track.videoId)
-            val queue = if (index >= 0) partyQueue else listOf(track)
-            val startIndex = if (index >= 0) index else 0
-            // Off the main thread: building an item resolves artwork sizes and
-            // asks [com.music.streamx.download.Downloads] whether each track is
-            // already on disk, which is a stat per downloaded song. See
-            // [MediaController.playSongs], which moves it for the same reason.
-            val items = withContext(Dispatchers.Default) { queue.map { it.toSong().toMediaItem() } }
-            val exo = player()
-            if (exo == null) {
-                // Nothing was applied, so the next tick has to be free to try
-                // again rather than believing this track is already on its way.
-                loadingVideoId = null
-                return@launch
+        loadJob = scope.launch {
+            try {
+                // The queue is only usable if the track is actually in it. It may
+                // not be: the queue and the track are two controls, and between them
+                // the party holds a new running order with the old song still
+                // current. `indexOfFirst(...).coerceAtLeast(0)` turned that
+                // not-found into index 0 and played whatever happened to be first —
+                // a different song entirely, with nothing on screen to explain it.
+                // Falling back to the track alone is always right; falling back to
+                // position zero never is.
+                val partyQueue = party.queue.items
+                val index = partyQueueIndexOf(party.queue, party.playback, track.videoId)
+                val queue = if (index >= 0) partyQueue else listOf(track)
+                val startIndex = if (index >= 0) index else 0
+                // Off the main thread: building an item resolves artwork sizes and
+                // asks [com.music.streamx.download.Downloads] whether each track is
+                // already on disk, which is a stat per downloaded song. See
+                // [MediaController.playSongs], which moves it for the same reason.
+                val items = withContext(Dispatchers.Default) { queue.map { it.toSong().toMediaItem() } }
+                if (!isActive || ListenTogether.state.value.playback.track?.videoId != track.videoId) {
+                    return@launch
+                }
+                val exo = player() ?: return@launch
+                // Read after the build, not before: assembling a long queue takes
+                // real time, and the party's playhead has moved on by exactly that
+                // much. Taken beforehand, every track change would start this device
+                // a little behind and then be hauled forward by a correcting seek.
+                val startAt = ListenTogether.partyPositionMs() ?: party.playback.positionMs
+                exo.setMediaItems(items, startIndex, startAt)
+                exo.prepare()
+                // Not started here even when the party is playing: the resume may be
+                // scheduled a moment out, and [reconcile] owns that wait. Preparing
+                // now is what makes this device ready to hit that instant.
+                //
+                // Nor started on an unmeasured clock, which is the state a device
+                // joining a playing party is in: [ListenTogether.partyPositionMs]
+                // falls back to the server's reading at the moment it sent the frame
+                // and [ListenTogether.msUntilStart] answers 0, so starting here would
+                // begin at a position nobody has checked. The track is loaded and on
+                // screen either way; the pong is moments out, and the [reconcile]
+                // below starts it the instant the clock lands.
+                if (party.playback.isPlaying &&
+                    party.clockSynced &&
+                    ListenTogether.msUntilStart() <= 0L
+                ) {
+                    exo.play()
+                }
+                reconcile()
+            } finally {
+                if (loadingVideoId == track.videoId) {
+                    loadingVideoId = null
+                }
             }
-            // Read after the build, not before: assembling a long queue takes
-            // real time, and the party's playhead has moved on by exactly that
-            // much. Taken beforehand, every track change would start this device
-            // a little behind and then be hauled forward by a correcting seek.
-            val startAt = ListenTogether.partyPositionMs() ?: party.playback.positionMs
-            exo.setMediaItems(items, startIndex, startAt)
-            exo.prepare()
-            // Not started here even when the party is playing: the resume may be
-            // scheduled a moment out, and [reconcile] owns that wait. Preparing
-            // now is what makes this device ready to hit that instant.
-            //
-            // Nor started on an unmeasured clock, which is the state a device
-            // joining a playing party is in: [ListenTogether.partyPositionMs]
-            // falls back to the server's reading at the moment it sent the frame
-            // and [ListenTogether.msUntilStart] answers 0, so starting here would
-            // begin at a position nobody has checked. The track is loaded and on
-            // screen either way; the pong is moments out, and the [reconcile]
-            // below starts it the instant the clock lands.
-            if (party.playback.isPlaying &&
-                party.clockSynced &&
-                ListenTogether.msUntilStart() <= 0L
-            ) {
-                exo.play()
-            }
-            reconcile()
         }
     }
 
@@ -910,7 +940,11 @@ class PartySync(
 
     private fun onLeftParty() {
         Log.i(TAG, "left party, restoring personal queue if stashed")
+        loadJob?.cancel()
+        loadJob = null
         loadingVideoId = null
+        startJob?.cancel()
+        scheduledStartAnchorMs = Long.MIN_VALUE
         focusLost = false
         rejoining = false
         val stashed = PartyPersonalQueueStash.load()

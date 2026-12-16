@@ -28,7 +28,9 @@ import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
+import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
@@ -51,6 +53,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -611,13 +614,48 @@ object ListenTogether {
             }
             if (!response.status.isSuccess()) return@runCatching false
             val body = runCatching { response.bodyAsText() }.getOrDefault("")
-            body.contains("\"ok\":true")
+            isHealthyHealthzBody(body)
         }.getOrElse {
             Log.w(TAG, "health check failed for ${redact(raw)}: ${redact(it.message)}")
             false
         }
         val elapsed = clock.nowMs() - start
         return ProbeResult(isOnline = isOnline, latencyMs = if (isOnline) elapsed.coerceAtLeast(0L) else 0L)
+    }
+
+    internal fun isHealthyHealthzBody(body: String): Boolean = runCatching {
+        json.parseToJsonElement(body).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == true
+    }.getOrDefault(false)
+
+    internal fun normalizePartyCode(raw: String): String = buildString(raw.length) {
+        for (ch in raw.uppercase()) {
+            if (!ch.isLetterOrDigit()) continue
+            append(
+                when (ch) {
+                    'I', 'L' -> '1'
+                    'O' -> '0'
+                    else -> ch
+                },
+            )
+        }
+    }
+
+    internal fun isTerminalPartyHttpStatus(statusCode: Int): Boolean =
+        statusCode == 401 || statusCode == 403 || statusCode == 404
+
+    private suspend fun probeMembershipTerminalError(serverBase: String, code: String, heldToken: String): String? {
+        if (serverBase.isBlank() || code.isBlank() || heldToken.isBlank()) return null
+        return runCatching {
+            val response = http.get("$serverBase/api/parties/$code") {
+                header("Authorization", "Bearer $heldToken")
+                timeout { requestTimeoutMillis = CUSTOM_SERVER_TIMEOUT_MS }
+            }
+            if (!isTerminalPartyHttpStatus(response.status.value)) return@runCatching null
+            val body = runCatching { response.bodyAsText() }.getOrDefault("")
+            val parsed = runCatching { json.decodeFromString(ApiError.serializer(), body) }.getOrNull()
+            parsed?.message?.takeIf { it.isNotBlank() }
+                ?: if (response.status.value == 404) "This party has ended." else "This device is no longer in that party."
+        }.getOrNull()
     }
 
     private suspend fun probeHealth(baseUrl: String): Boolean =
@@ -659,6 +697,8 @@ object ListenTogether {
     @Volatile
     private var session: DefaultClientWebSocketSession? = null
     private var socketJob: Job? = null
+    @Volatile
+    private var lastPongAtMs: Long = 0L
 
     fun init(context: Context) {
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -825,7 +865,19 @@ object ListenTogether {
             ),
         )
 
+        val oldServer = activePartyServerBase
+        val oldCode = _state.value.code
+        val oldToken = token
+
         withContext(NonCancellable) {
+            if (!oldCode.isNullOrBlank() && !oldToken.isNullOrBlank() &&
+                (oldServer != serverBase || !oldCode.equals(membership.code, ignoreCase = true))
+            ) {
+                releaseStaleSlotOnServer(oldServer ?: resolveHttpBase(effectiveIdleServerBase()), oldCode, oldToken)
+            }
+            socketJob?.cancel()
+            socketJob = null
+            session = null
             activePartyServerBase = serverBase
             token = membership.token
             prefs.edit()
@@ -872,7 +924,7 @@ object ListenTogether {
     private suspend fun doJoinOnServer(serverBase: String, code: String, nickname: String): String {
         val who = identity(nickname) ?: throw PartyException("not_signed_in", "This device can't be used to listen together.")
         if (serverBase.isBlank()) throw PartyException("no_server", "Set the party server address first.")
-        val cleaned = code.filter { it.isLetterOrDigit() }.uppercase()
+        val cleaned = normalizePartyCode(code)
         if (cleaned.length != CODE_LENGTH) {
             throw PartyException("bad_code", "A party code is six letters or digits.")
         }
@@ -882,7 +934,19 @@ object ListenTogether {
             JoinRequest(who.userId, who.deviceId, who.name, who.avatar),
         )
 
+        val oldServer = activePartyServerBase
+        val oldCode = _state.value.code
+        val oldToken = token
+
         withContext(NonCancellable) {
+            if (!oldCode.isNullOrBlank() && !oldToken.isNullOrBlank() &&
+                (oldServer != serverBase || !oldCode.equals(membership.code, ignoreCase = true))
+            ) {
+                releaseStaleSlotOnServer(oldServer ?: resolveHttpBase(effectiveIdleServerBase()), oldCode, oldToken)
+            }
+            socketJob?.cancel()
+            socketJob = null
+            session = null
             activePartyServerBase = serverBase
             token = membership.token
             prefs.edit()
@@ -959,7 +1023,7 @@ object ListenTogether {
                 }
             }
 
-            val cleanedTargetCode = targetCode.filter { it.isLetterOrDigit() }.uppercase()
+            val cleanedTargetCode = normalizePartyCode(targetCode)
             if (cleanedTargetCode.length != CODE_LENGTH) {
                 return@withContext if (_state.value.inParty) {
                     SwitchPartyResult.TargetFailedRecovered(_state.value.code.orEmpty(), "A party code is six letters or digits.")
@@ -1045,7 +1109,7 @@ object ListenTogether {
     }
 
     /** Give up this device's slot. The party carries on without it. */
-    suspend fun leaveParty() = switchMutex.withLock {
+    suspend fun leaveParty(exitError: String? = null) = switchMutex.withLock {
         withContext(Dispatchers.IO) {
             val code = _state.value.code
             val held = token
@@ -1057,7 +1121,7 @@ object ListenTogether {
             token = null
             activePartyServerBase = null
             prefs.edit().remove(KEY_CODE).remove(KEY_TOKEN).apply()
-            _state.value = State()
+            _state.value = State(error = exitError)
             if (code != null && held != null) {
                 releaseStaleSlotOnServer(currentServer, code, held)
             }
@@ -1217,6 +1281,7 @@ object ListenTogether {
         while (currentScopeActive()) {
             val code = _state.value.code ?: return
             val held = token ?: return
+            val httpBase = activePartyServerBase ?: resolveHttpBase(effectiveIdleServerBase())
             try {
                 _state.update { it.copy(connection = Connection.CONNECTING) }
                 http.webSocket(
@@ -1224,6 +1289,7 @@ object ListenTogether {
                     request = { header("Authorization", "Bearer $held") },
                 ) {
                     session = this
+                    lastPongAtMs = clock.nowMs()
                     backoffMs = 1_000L
                     _state.update { it.copy(connection = Connection.LIVE, error = null) }
                     launch { pingLoop() }
@@ -1236,6 +1302,14 @@ object ListenTogether {
                 throw cancelled
             } catch (failure: Exception) {
                 Log.w(TAG, "party socket dropped: ${redact(failure.message)}")
+                val terminalError = probeMembershipTerminalError(httpBase, code, held)
+                if (terminalError != null) {
+                    if (currentScopeActive() && _state.value.code == code && token == held) {
+                        Log.i(TAG, "party membership is no longer valid; stopping reconnect")
+                        scope.launch { leaveParty(terminalError) }
+                    }
+                    return
+                }
             } finally {
                 session = null
             }
@@ -1273,6 +1347,11 @@ object ListenTogether {
         }
         while (true) {
             delay(PING_INTERVAL_MS)
+            if (clock.nowMs() - lastPongAtMs > PONG_WATCHDOG_MS) {
+                Log.w(TAG, "party socket pong timeout; reconnecting")
+                runCatching { close(CloseReason(CloseReason.Codes.GOING_AWAY, "pong_timeout")) }
+                return
+            }
             ping()
         }
     }
@@ -1335,6 +1414,7 @@ object ListenTogether {
             }
 
             "pong" -> {
+                lastPongAtMs = received
                 val sentAt = frame["clientMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: return
                 val serverMs = frame["serverMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: return
                 clock.record(sentAt, serverMs, received)
@@ -1424,7 +1504,7 @@ object ListenTogether {
                 // ordinary way to reach here is the server having restarted,
                 // which on a free instance is every idle spin-down.
                 if (reason == "bad_token" || reason == "no_such_party") {
-                    scope.launch { leaveParty() }
+                    scope.launch { leaveParty(message) }
                 }
             }
 
@@ -1436,10 +1516,17 @@ object ListenTogether {
                 // A removal is the one kind worth remembering: the code goes on
                 // this device's own shut-out list before the state carrying it
                 // is torn down. See [recentKicks].
-                if (frame["reason"]?.jsonPrimitive?.content == "kicked") {
+                val reason = frame["reason"]?.jsonPrimitive?.content
+                val message = frame["message"]?.jsonPrimitive?.content
+                if (reason == "kicked") {
                     _state.value.code?.let(::recordKick)
                 }
-                scope.launch { leaveParty() }
+                val exitMessage = message ?: when (reason) {
+                    "kicked" -> "The host removed you from this party."
+                    "expired" -> "This party has ended."
+                    else -> null
+                }
+                scope.launch { leaveParty(exitMessage) }
             }
         }
     }
@@ -1527,7 +1614,7 @@ object ListenTogether {
 
     /** @see recentKicks */
     private fun recordKick(code: String) {
-        val normalised = code.filter { it.isLetterOrDigit() }.uppercase()
+        val normalised = normalizePartyCode(code)
         if (normalised.isEmpty()) return
         writeKicks(recentKicks() + (normalised to System.currentTimeMillis() + KICK_BLOCK_MS))
     }
@@ -1540,7 +1627,7 @@ object ListenTogether {
      * rather than with a timer.
      */
     private fun refuseIfRecentlyKicked(code: String) {
-        if (recentKicks().containsKey(code)) {
+        if (recentKicks().containsKey(normalizePartyCode(code))) {
             throw PartyException(
                 "recently_kicked",
                 "Couldn’t let you in — you’ve recently been kicked out of this party.",
@@ -1585,7 +1672,7 @@ object ListenTogether {
      * on screen rather than after a confirmation the listener cannot act on.
      */
     suspend fun previewParty(code: String, server: String? = null): Result<PartyPreview> {
-        val cleaned = code.filter { it.isLetterOrDigit() }.uppercase()
+        val cleaned = normalizePartyCode(code)
         if (cleaned.length != CODE_LENGTH) {
             return Result.failure(PartyException("bad_code", "A party code is six letters or digits."))
         }
@@ -1715,6 +1802,7 @@ object ListenTogether {
     private const val KICK_BLOCK_MS = 24L * 60 * 60 * 1000
 
     private const val PING_INTERVAL_MS = 15_000L
+    private const val PONG_WATCHDOG_MS = 45_000L
     // Polled only while the Listen Together screen is open and no party socket is
     // live (see shouldSkipIdleProbe), so 10s costs nothing when nobody is looking.
     private const val HEALTH_POLL_INTERVAL_MS = 10_000L

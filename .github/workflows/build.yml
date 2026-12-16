@@ -25,23 +25,16 @@ jobs:
       - name: Install Android toolchain
         run: sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Configure release signing
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: python3 .github/scripts/configure-signing.py
-      - name: Build ARM64 release APK
-        run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:assembleProdRelease
-      - name: Upload ARM64 APK
+      - name: Build ARM64 debug APK
+        run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:assembleProdDebug
+      - name: Upload ARM64 debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: StreamX-arm64-v8a-release
-          path: app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release.apk
+          name: StreamX-arm64-v8a-debug
+          path: app/build/outputs/apk/prod/debug/app-prod-arm64-v8a-debug.apk
           if-no-files-found: error
       - name: Run unit tests
-        run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:testProdReleaseUnitTest
+        run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:testProdDebugUnitTest
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -72,14 +65,14 @@ jobs:
           base = re.search(r'val appBaseVersion = "([0-9]+(?:\.[0-9]+)+)"', gradle).group(1)
           version = f"{base}.{os.environ['GITHUB_RUN_NUMBER']}"
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write(f'version={version}\ntag=v{version}\n')
-      - name: Download tested APK
+              out.write(f'version={version}\ntag=v{version}-debug\n')
+      - name: Download tested debug APK
         uses: actions/download-artifact@v4
         with:
-          name: StreamX-arm64-v8a-release
+          name: StreamX-arm64-v8a-debug
           path: release
           github-token: ${{ github.token }}
-      - name: Publish APK to Releases
+      - name: Publish debug APK to Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -91,15 +84,15 @@ jobs:
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
-          apk="StreamX-arm64-v8a.apk"
-          mv release/app-prod-arm64-v8a-release.apk "release/$apk"
+          apk="StreamX-arm64-v8a-debug.apk"
+          mv release/app-prod-arm64-v8a-debug.apk "release/$apk"
           (cd release && sha256sum "$apk" > SHA256SUMS.txt)
           cat > release/notes.md <<EOF
-          Tested ARM64 build of StreamX for Android 8.0+.
+          Tested ARM64 debug build of StreamX for Android 8.0+.
 
-          Download **$apk** below and install it directly. The APK uses the existing release signing key.
+          Download **$apk** below and install it directly. Signed with the standard Android debug key for testing.
 
-          Built from commit \`$COMMIT_SHA\`. Release build and unit tests passed in [GitHub Actions]($RUN_URL).
+          Built from commit \`$COMMIT_SHA\`. Debug build and unit tests passed in [GitHub Actions]($RUN_URL).
 
           EOF
           # Keep the source tag exact while using the default branch for the
@@ -113,7 +106,7 @@ jobs:
             gh release upload "$tag" "release/$apk" release/SHA256SUMS.txt --clobber
           else
             gh release create "$tag" "release/$apk" release/SHA256SUMS.txt \
-              --verify-tag --title "StreamX $APP_VERSION" \
+              --verify-tag --title "StreamX $APP_VERSION (Debug)" \
               --latest --notes-file release/notes.md
           fi
-          gh release edit "$tag" --title "StreamX $APP_VERSION" --prerelease=false --latest --notes-file release/notes.md
+          gh release edit "$tag" --title "StreamX $APP_VERSION (Debug)" --prerelease=false --latest --notes-file release/notes.md
