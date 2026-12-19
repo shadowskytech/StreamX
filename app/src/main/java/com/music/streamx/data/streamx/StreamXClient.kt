@@ -1,5 +1,6 @@
 package com.music.streamx.data.streamx
 
+import com.music.streamx.data.Http
 import com.music.streamx.data.model.*
 import com.music.streamx.data.sources.*
 import kotlinx.coroutines.CancellationException
@@ -27,7 +28,7 @@ class StreamXClient(
 ) {
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
-        private val sharedHttp = OkHttpClient.Builder()
+        private val sharedHttp = Http.client.newBuilder()
             .connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
             .callTimeout(75, TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
         const val BROWSE_PREFIX = "streamx:"
@@ -191,8 +192,17 @@ class StreamXClient(
         val kbps = format.kbps
         // StreamGO currently serves originals; it has no bitrate-cap transcoding endpoint.
         if (streamRequest is StreamRequest.Capped && (format.isLossless == true || kbps == null || kbps > streamRequest.maxKbps)) return null
-        return SourceStream(url = url(listOf("tracks", id, "stream")).toString(), format = format,
-            headers = headers(), durationSec = audio.int("duration_sec"), sourceConfigId = config.id)
+        return SourceStream(
+            url = url(listOf("tracks", id, "stream")).toString(),
+            format = format,
+            headers = headers() + ("X-StreamX-Client" to "android-native"),
+            durationSec = audio.int("duration_sec"),
+            sourceConfigId = config.id,
+        )
+    }
+
+    suspend fun warm(id: String) {
+        if (!cloud) request(listOf("tracks", id, "warm"))
     }
 
     suspend fun songs(path: List<String>, query: Map<String, String> = emptyMap()): List<Song> =

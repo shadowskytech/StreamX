@@ -945,6 +945,38 @@ object AudioCache {
             // then cache it under a key playback is never going to ask for —
             // it plays the download instead. See [Song.toMediaItem].
             .filter { it !in Downloads.saved.value }
+        val headItem = upcoming.firstOrNull()
+        val headSource = headItem?.let { SourceRegistry.parseTrackKey(it.mediaId) }
+        val headConfig = headSource?.first?.let { SourceRegistry.config(it) }
+        if (headSource != null && headConfig?.kind == SourceKind.STREAMX) {
+            val shouldPreload = headItem.mediaId !in Downloads.saved.value
+            if (!shouldPreload && videoIds.isEmpty()) return
+            job = scope.launch {
+                if (shouldPreload) {
+                    launch(TrackLog.about(headItem.mediaId)) {
+                        delay(PREFETCH_DELAY_MS)
+                        if (pendingQueue.firstOrNull() != headItem.mediaId) return@launch
+                        runCatching {
+                            com.music.streamx.data.streamx.StreamXClient(
+                                headConfig,
+                                com.music.streamx.data.streamx.StreamXSession.state.value,
+                            ).warm(headSource.second)
+                        }
+                        if (pendingQueue.firstOrNull() != headItem.mediaId) return@launch
+                        val sourceUri = headItem.playbackUri
+                            ?: Uri.parse(SourceRegistry.trackUri(headSource.first, headSource.second))
+                        fetch(keyFactory.buildCacheKey(DataSpec(sourceUri)), sourceUri, 0, PRELOAD_BYTES)
+                    }
+                }
+                if (videoIds.isNotEmpty()) {
+                    launch {
+                        delay(PREFETCH_DELAY_MS)
+                        warmYouTubeUrls(videoIds.take(QUEUE_LOOKAHEAD + 1), skipVideoId = null)
+                    }
+                }
+            }
+            return
+        }
         // With substitution possible, only the *bytes* half drops out. Read-
         // ahead builds its own spec below from an id alone and carries none of
         // the title and artist a substitution is matched on — so it resolves
@@ -1013,18 +1045,21 @@ object AudioCache {
                 }
                 launch {
                     delay(PREFETCH_DELAY_MS)
-                    for (id in videoIds.take(QUEUE_LOOKAHEAD + 1).let { if (cacheBytes) it.drop(1) else it }) {
-                        // A track already pinned to another source has no use
-                        // for a YouTube URL: nothing will ask for one, and
-                        // minting it spends a client walk to fill a cache entry
-                        // that is never read.
-                        if (id == next && warmed != null) continue
-                        runCatching { StreamResolver.resolve(id) }
-                            .onFailure { TrackLog.d(TAG, "queue warm-up skipped $id: ${it.message}", about = id) }
-                        delay(QUEUE_RESOLVE_STAGGER_MS)
-                    }
+                    warmYouTubeUrls(
+                        videoIds.take(QUEUE_LOOKAHEAD + 1).let { if (cacheBytes) it.drop(1) else it },
+                        skipVideoId = if (warmed != null) next else null,
+                    )
                 }
             }
+        }
+    }
+
+    private suspend fun warmYouTubeUrls(ids: List<String>, skipVideoId: String?) {
+        for (id in ids) {
+            if (id == skipVideoId) continue
+            runCatching { StreamResolver.resolve(id) }
+                .onFailure { TrackLog.d(TAG, "queue warm-up skipped $id: ${it.message}", about = id) }
+            delay(QUEUE_RESOLVE_STAGGER_MS)
         }
     }
 
@@ -1038,7 +1073,7 @@ object AudioCache {
      * else. It rides along from the queue instead — see
      * [PlaybackService.prefetchAround][com.music.streamx.playback.PlaybackService].
      */
-    data class Upcoming(val mediaId: String, val target: TrackMatcher.Target)
+    data class Upcoming(val mediaId: String, val target: TrackMatcher.Target, val playbackUri: Uri? = null)
 
     /**
      * Nothing to read ahead for once playback stops. The queue is cleared with

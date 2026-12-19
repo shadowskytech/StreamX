@@ -8,6 +8,7 @@ import android.net.Network
 import com.music.streamx.StreamXApplication
 import com.music.streamx.BuildConfig
 import com.music.streamx.data.DebugLog as Log
+import com.music.streamx.data.Http
 import com.music.streamx.data.settings.AppSettings
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
@@ -236,6 +237,10 @@ object ListenTogether {
                 connectTimeout(15, TimeUnit.SECONDS)
                 pingInterval(20, TimeUnit.SECONDS)
                 retryOnConnectionFailure(true)
+                connectionPool(Http.client.connectionPool)
+                dispatcher(Http.client.dispatcher)
+                // Force HTTP/1.1 ALPN so OkHttp RFC 6455 WebSocket upgrades do not fail over HTTP/2 proxies.
+                protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             }
         }
         install(ContentNegotiation) { json(json) }

@@ -593,7 +593,7 @@ class PartySync(
                 }
                 return
             }
-            if (want != null) exo.seekTo(want)
+            if (want != null && abs(exo.currentPosition - want) > ALIGN_TOLERANCE_MS) exo.seekTo(want)
             deferredPlayPending = false
             startJob?.cancel()
             scheduledStartAnchorMs = Long.MIN_VALUE
@@ -1056,7 +1056,7 @@ class PartySync(
          * synchronised — it makes it seek more often, which is what people
          * actually hear.
          */
-        const val DRIFT_LIMIT_MS = 1_200L
+        const val DRIFT_LIMIT_MS = 1_500L
 
         /** Readings in a row above the limit before a correction is made. */
         const val DRIFT_STRIKES = 2

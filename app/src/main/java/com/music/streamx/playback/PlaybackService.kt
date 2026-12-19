@@ -6022,12 +6022,14 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun prefetchAround(player: ExoPlayer) {
         val nextIndex = player.nextMediaItemIndex
-        val upcomingSongs = if (nextIndex != C.INDEX_UNSET) {
+        val upcomingItems = if (nextIndex != C.INDEX_UNSET) {
             val end = (nextIndex + AudioCache.QUEUE_DEPTH - 1).coerceAtMost(player.mediaItemCount - 1)
-            (nextIndex..end).map { index -> player.getMediaItemAt(index).toSong() }
+            (nextIndex..end).map { index -> player.getMediaItemAt(index) }
         } else {
             emptyList()
         }
+        val upcomingSongs = upcomingItems.map { it.toSong() }
+        val upcomingUris = upcomingItems.associate { it.mediaId to it.localConfiguration?.uri }
         // So whatever read-ahead writes for these can be named in the Cached
         // songs folder; its own requests carry nothing but an id.
         AudioCache.noteSongs(upcomingSongs)
@@ -6046,6 +6048,7 @@ class PlaybackService : MediaLibraryService() {
                     AudioCache.Upcoming(
                         mediaId = song.videoId,
                         target = TrackMatcher.targetOf(song),
+                        playbackUri = upcomingUris[song.videoId],
                     )
                 },
             )
@@ -8817,8 +8820,8 @@ class PlaybackService : MediaLibraryService() {
         /** Past any song, so the byte ceiling is what stops loading. */
         const val FAR_BUFFER_MS = 15 * 60 * 1000
 
-        /** ~6 minutes at 160kbps: a whole track, for all but the longest. */
-        const val FAR_BUFFER_BYTES = 8 * 1024 * 1024
+        /** ~12 minutes at 160kbps, or ~2 minutes of lossless: buffer ceiling for remote HTTP/Jam streams. */
+        const val FAR_BUFFER_BYTES = 16 * 1024 * 1024
 
         /**
          * A short nudge backwards, and no more: this shares the byte ceiling
@@ -8826,11 +8829,11 @@ class PlaybackService : MediaLibraryService() {
          */
         const val BACK_BUFFER_MS = 30 * 1000
 
-        /** Enough to cover the decoder's own latency, not seconds of dead air. */
-        const val START_PLAYBACK_MS = 500
+        /** Sized to match server JAM_PLAY_LEAD_MS (1.5s) for a smooth remote start without excessive dead air. */
+        const val START_PLAYBACK_MS = 1_500
 
         /** More room after a stall than at the start — see the load control. */
-        const val RESUME_PLAYBACK_MS = 2_000
+        const val RESUME_PLAYBACK_MS = 4_000
 
         /**
          * Outer cap on stream resolution. Individual client calls and probes

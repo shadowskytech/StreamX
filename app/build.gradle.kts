@@ -57,7 +57,7 @@ val lastfmSecret: String = (
 val listenTogetherServer: String = (
     localProps.getProperty("LISTEN_TOGETHER_SERVER")
         ?: System.getenv("LISTEN_TOGETHER_SERVER")
-        ?: "https://streamx-listen-together.onrender.com"
+        ?: "https://music.161.118.206.223.sslip.io"
     ).trim().trimEnd('/')
 
 /*
