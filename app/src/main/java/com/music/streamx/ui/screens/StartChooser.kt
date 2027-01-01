@@ -100,8 +100,8 @@ internal fun StartChooser(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val downloads = remember { StartDownloads() }
-    val plugins = rememberRepositoryCatalogue("plugin")
-    val skinCatalogue = rememberRepositoryCatalogue("skin")
+    val plugins = emptyList<RepositoryExtension>()
+    val skinCatalogue = emptyList<RepositoryExtension>()
     // Android's package list, not only StreamX's extension scan: CloudStream, for
     // one, is tracked apart from it. Rechecked whenever a scan runs, which the
     // start page triggers on resume, so returning from the installer updates it.
