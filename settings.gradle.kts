@@ -19,5 +19,6 @@ rootProject.name = "StreamX"
 include(":shared")
 include(":sharedUi")
 include(":app")
+include(":desktopApp")
 
 // Installable skins are built in StreamXProject/Skins.
