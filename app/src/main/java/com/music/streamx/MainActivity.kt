@@ -3436,8 +3436,6 @@ private fun StreamXApp(
                             currentSong = player.song,
                             isPlaying = player.isPlaying,
                             title = if(solidAdaptiveNavigation) "Home" else stringResource(R.string.listen_now),
-                            signedIn = signedIn,
-                            onSignIn = { if (SourceRegistry.catalogue.value in listOf(SourceKind.STREAMX, SourceKind.CLOUDSTREAM)) onOpenStreamXSetup() else webSession = WebSessionMode.SIGN_IN },
                             onItemClick = { item, shelfTitle ->
                                 val song = shelfSong(item)
                                 // Hoisted because ShelfItem lives in :shared, and
