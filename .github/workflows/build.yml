@@ -13,6 +13,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,13 +34,38 @@ jobs:
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
           sdkmanager "platforms;android-37.0" || sdkmanager "platforms;android-37"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build ARM64 debug APK
-        run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:assembleProdDebug
-      - name: Upload ARM64 debug APK
+      - name: Configure signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASSWORD:-}" && -n "${ANDROID_KEY_ALIAS:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+            python3 .github/scripts/configure-signing.py
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build ARM64 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-apk
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:assembleProdRelease
+            cp app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release.apk release-apk/StreamX-arm64-v8a-release.apk
+          else
+            ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:assembleProdDebug
+            cp app/build/outputs/apk/prod/debug/app-prod-arm64-v8a-debug.apk release-apk/StreamX-arm64-v8a-debug.apk
+          fi
+      - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: StreamX-arm64-v8a-debug
-          path: app/build/outputs/apk/prod/debug/app-prod-arm64-v8a-debug.apk
+          name: StreamX-arm64-v8a-apk
+          path: release-apk/*.apk
           if-no-files-found: error
       - name: Run unit tests
         run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:testProdDebugUnitTest
@@ -64,6 +91,8 @@ jobs:
           persist-credentials: false
       - name: Resolve release version
         id: source
+        env:
+          SIGNED: ${{ needs.build.outputs.signed }}
         shell: python
         run: |
           import os, re
@@ -71,35 +100,44 @@ jobs:
           gradle = Path('app/build.gradle.kts').read_text()
           base = re.search(r'val appBaseVersion = "([0-9]+(?:\.[0-9]+)+)"', gradle).group(1)
           version = f"{base}.{os.environ['GITHUB_RUN_NUMBER']}"
+          tag = f"v{version}" if os.environ.get('SIGNED') == 'true' else f"v{version}-debug"
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write(f'version={version}\ntag=v{version}-debug\n')
-      - name: Download tested debug APK
+              out.write(f'version={version}\ntag={tag}\n')
+      - name: Download tested APK
         uses: actions/download-artifact@v4
         with:
-          name: StreamX-arm64-v8a-debug
+          name: StreamX-arm64-v8a-apk
           path: release
           github-token: ${{ github.token }}
-      - name: Publish debug APK to Releases
+      - name: Publish APK to Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.source.outputs.tag }}
           APP_VERSION: ${{ steps.source.outputs.version }}
+          SIGNED: ${{ needs.build.outputs.signed }}
           COMMIT_SHA: ${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
-          apk="StreamX-arm64-v8a-debug.apk"
-          mv release/app-prod-arm64-v8a-debug.apk "release/$apk"
+          if [[ "$SIGNED" == "true" ]]; then
+            apk="StreamX-arm64-v8a-release.apk"
+            title="StreamX $APP_VERSION"
+            note_kind="Signed release build"
+          else
+            apk="StreamX-arm64-v8a-debug.apk"
+            title="StreamX $APP_VERSION (Debug)"
+            note_kind="Debug build (configure signing secrets for persistent signed releases)"
+          fi
           (cd release && sha256sum "$apk" > SHA256SUMS.txt)
           cat > release/notes.md <<EOF
-          Tested ARM64 debug build of StreamX for Android 8.0+.
+          Tested ARM64 build of StreamX for Android 8.0+.
 
-          Download **$apk** below and install it directly. Signed with the standard Android debug key for testing.
+          Download **$apk** below and install it directly.
 
-          Built from commit \`$COMMIT_SHA\`. Debug build and unit tests passed in [GitHub Actions]($RUN_URL).
+          Built from commit \`$COMMIT_SHA\`. $note_kind and unit tests passed in [GitHub Actions]($RUN_URL).
 
           EOF
           # Keep the source tag exact while using the default branch for the
@@ -113,7 +151,7 @@ jobs:
             gh release upload "$tag" "release/$apk" release/SHA256SUMS.txt --clobber
           else
             gh release create "$tag" "release/$apk" release/SHA256SUMS.txt \
-              --verify-tag --title "StreamX $APP_VERSION (Debug)" \
+              --verify-tag --title "$title" \
               --latest --notes-file release/notes.md
           fi
-          gh release edit "$tag" --title "StreamX $APP_VERSION (Debug)" --prerelease=false --latest --notes-file release/notes.md
+          gh release edit "$tag" --title "$title" --prerelease=false --latest --notes-file release/notes.md
