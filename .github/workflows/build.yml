@@ -26,7 +26,11 @@ jobs:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
       - name: Install Android toolchain
-        run: sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+          sdkmanager "platforms;android-37.0" || sdkmanager "platforms;android-37"
       - uses: gradle/actions/setup-gradle@v4
       - name: Build ARM64 debug APK
         run: ./gradlew --no-daemon --max-workers=2 -PstreamxAbis=arm64-v8a -PappBuildNumber=${{ github.run_number }} :app:assembleProdDebug
