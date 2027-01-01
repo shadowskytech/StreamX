@@ -3433,6 +3433,7 @@ private fun StreamXApp(
                             },
                             state = homeState,
                             listState = homeListState,
+                            leadHero = false,
                             currentSong = player.song,
                             isPlaying = player.isPlaying,
                             title = if(solidAdaptiveNavigation) "Home" else stringResource(R.string.listen_now),
