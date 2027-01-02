@@ -77,117 +77,9 @@ jobs:
           path: |
             app/build/reports/tests/
             app/build/test-results/
-  build-linux:
-    name: Build Linux AppImage
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Download static ffmpeg (Linux x86_64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p desktopApp/resources/common /tmp/ffmpeg-linux
-          curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg-linux/ffmpeg.tar.xz
-          tar -xJf /tmp/ffmpeg-linux/ffmpeg.tar.xz -C /tmp/ffmpeg-linux --wildcards "*/bin/ffmpeg"
-          cp /tmp/ffmpeg-linux/*/bin/ffmpeg desktopApp/resources/common/ffmpeg
-          chmod +x desktopApp/resources/common/ffmpeg
-      - name: Build Linux app image
-        run: ./gradlew --no-daemon --max-workers=2 -PappBuildNumber=${{ github.run_number }} :desktopApp:packageAppImage
-      - name: Stage Linux AppImage
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf AppDir release-linux
-          mkdir -p AppDir/usr release-linux
-          app_dir="desktopApp/build/compose/binaries/main/app/StreamX"
-          test -x "$app_dir/bin/StreamX"
-          cp -a "$app_dir"/* AppDir/usr/
-          cat > AppDir/AppRun <<'EOF'
-          #!/bin/sh
-          HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/usr/bin/StreamX" "$@"
-          EOF
-          chmod +x AppDir/AppRun
-          cat > AppDir/StreamX.desktop <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=StreamX
-          Exec=StreamX
-          Icon=StreamX
-          Categories=AudioVideo;Audio;Player;
-          Terminal=false
-          EOF
-          desktopApp/resources/common/ffmpeg -loglevel error -y -i app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp AppDir/StreamX.png || cp "$app_dir/lib/StreamX.png" AppDir/StreamX.png
-          ln -sf StreamX.png AppDir/.DirIcon
-          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
-          chmod +x /tmp/appimagetool
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool --no-appstream AppDir release-linux/StreamX-linux-x86_64.AppImage
-          chmod +x release-linux/StreamX-linux-x86_64.AppImage
-          test -s release-linux/StreamX-linux-x86_64.AppImage
-      - name: Upload Linux AppImage
-        uses: actions/upload-artifact@v4
-        with:
-          name: StreamX-linux-x86_64
-          path: release-linux/StreamX-linux-x86_64.AppImage
-          if-no-files-found: error
-  build-windows:
-    name: Build Windows EXE
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Download static ffmpeg (Windows x86_64)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path desktopApp/resources/common, "$env:TEMP/ffmpeg-win" | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "$env:TEMP/ffmpeg-win/ffmpeg.zip"
-          Expand-Archive -Path "$env:TEMP/ffmpeg-win/ffmpeg.zip" -DestinationPath "$env:TEMP/ffmpeg-win/extracted" -Force
-          $bin = Get-ChildItem -Path "$env:TEMP/ffmpeg-win/extracted" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          Copy-Item $bin.FullName -Destination "desktopApp/resources/common/ffmpeg.exe" -Force
-      - name: Build Windows EXE
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:WIX -and (Test-Path "$env:WIX\bin")) { "$env:WIX\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
-          elseif (-not (Get-Command light.exe -ErrorAction SilentlyContinue)) {
-            $wix = @("${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin", "${env:ProgramFiles(x86)}\WiX Toolset v3.11\bin") | Where-Object { Test-Path $_ } | Select-Object -First 1
-            if ($wix) { $wix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
-            else { choco install wixtoolset -y --no-progress }
-          }
-          ./gradlew.bat --no-daemon --max-workers=2 -PappBuildNumber=${{ github.run_number }} :desktopApp:packageExe
-      - name: Stage Windows EXE
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path release-win | Out-Null
-          $exe = Get-ChildItem -Path "desktopApp/build/compose/binaries/main/exe" -Filter "*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "Missing Windows EXE" }
-          Copy-Item $exe.FullName -Destination "release-win/StreamX-windows-x86_64.exe" -Force
-      - name: Upload Windows EXE
-        uses: actions/upload-artifact@v4
-        with:
-          name: StreamX-windows-x86_64
-          path: release-win/StreamX-windows-x86_64.exe
-          if-no-files-found: error
   publish:
     name: Publish StreamX release
-    needs: [build, build-linux, build-windows]
+    needs: build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -211,12 +103,13 @@ jobs:
           tag = f"v{version}" if os.environ.get('SIGNED') == 'true' else f"v{version}-debug"
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write(f'version={version}\ntag={tag}\n')
-      - name: Download tested artifacts
+      - name: Download tested APK
         uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
+          name: StreamX-arm64-v8a-apk
+          path: release
           github-token: ${{ github.token }}
-      - name: Publish releases (Android + Linux + Windows)
+      - name: Publish APK to Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -229,24 +122,22 @@ jobs:
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
-          mkdir -p release
           if [[ "$SIGNED" == "true" ]]; then
             apk="StreamX-arm64-v8a-release.apk"
             title="StreamX $APP_VERSION"
-            note_kind="Signed Android release build"
+            note_kind="Signed release build"
           else
             apk="StreamX-arm64-v8a-debug.apk"
             title="StreamX $APP_VERSION (Debug)"
-            note_kind="Android debug build (configure signing secrets for persistent signed releases)"
+            note_kind="Debug build (configure signing secrets for persistent signed releases)"
           fi
-          cp "release-artifacts/StreamX-arm64-v8a-apk/$apk" "release/$apk"
-          cp "release-artifacts/StreamX-linux-x86_64/StreamX-linux-x86_64.AppImage" "release/StreamX-linux-x86_64.AppImage"
-          cp "release-artifacts/StreamX-windows-x86_64/StreamX-windows-x86_64.exe" "release/StreamX-windows-x86_64.exe"
-          (cd release && sha256sum "$apk" StreamX-linux-x86_64.AppImage StreamX-windows-x86_64.exe > SHA256SUMS.txt)
+          (cd release && sha256sum "$apk" > SHA256SUMS.txt)
           cat > release/notes.md <<EOF
-          Builds for Android (ARM64), Linux (x86_64 AppImage), and Windows (x86_64 EXE).
+          Tested ARM64 build of StreamX for Android 8.0+.
 
-          Built from commit \`$COMMIT_SHA\`. $note_kind, desktop builds, and unit tests passed in [GitHub Actions]($RUN_URL).
+          Download **$apk** below and install it directly.
+
+          Built from commit \`$COMMIT_SHA\`. $note_kind and unit tests passed in [GitHub Actions]($RUN_URL).
 
           EOF
           # Keep the source tag exact while using the default branch for the
@@ -257,9 +148,9 @@ jobs:
           tagged_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object.sha')
           test "$tagged_sha" = "$COMMIT_SHA"
           if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" "release/$apk" release/StreamX-linux-x86_64.AppImage release/StreamX-windows-x86_64.exe release/SHA256SUMS.txt --clobber
+            gh release upload "$tag" "release/$apk" release/SHA256SUMS.txt --clobber
           else
-            gh release create "$tag" "release/$apk" release/StreamX-linux-x86_64.AppImage release/StreamX-windows-x86_64.exe release/SHA256SUMS.txt \
+            gh release create "$tag" "release/$apk" release/SHA256SUMS.txt \
               --verify-tag --title "$title" \
               --latest --notes-file release/notes.md
           fi
