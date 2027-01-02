@@ -51,3 +51,6 @@ AGENTS.md
 /StreamX/
 /apple-music-downloader/
 
+# Bundled desktop ffmpeg binaries downloaded during CI packaging
+/desktopApp/resources/
+
