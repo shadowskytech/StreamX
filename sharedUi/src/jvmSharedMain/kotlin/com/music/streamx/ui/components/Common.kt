@@ -342,16 +342,18 @@ fun SongRow(
 ) {
     val haptics = rememberHaptics()
     val swipeStateHolder = remember { mutableStateOf<SwipeToDismissBoxState?>(null) }
+    val swipeTriggered = remember { mutableStateOf(false) }
     var boxWidth by remember { mutableFloatStateOf(0f) }
 
     val currentOnSwipeToQueue by rememberUpdatedState(onSwipeToQueue)
 
     val swipeState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
-            if (value != SwipeToDismissBoxValue.Settled && currentOnSwipeToQueue != null) {
+            if (value != SwipeToDismissBoxValue.Settled && currentOnSwipeToQueue != null && !swipeTriggered.value) {
                 val offset = try { swipeStateHolder.value?.requireOffset() ?: 0f } catch (e: Exception) { 0f }
-                // Only queue if the physical drag reached half the box width, ignoring short accidental flings.
-                if (abs(offset) >= boxWidth * 0.45f) {
+                // Only queue if layout is measured and physical drag reached half width; latch until snap-back settles.
+                if (boxWidth > 0f && abs(offset) >= boxWidth * 0.45f) {
+                    swipeTriggered.value = true
                     haptics.play(Haptic.Select)
                     currentOnSwipeToQueue?.invoke()
                 }
@@ -403,6 +405,9 @@ fun SongRow(
                     // re-arms, but so does the spring-back after a successful
                     // queue, and that must not buzz the same gesture twice.
                     armed && travelled < armAt * 0.8f -> armed = false
+                }
+                if (swipeTriggered.value && travelled < boxWidth * 0.1f) {
+                    swipeTriggered.value = false
                 }
             }
     }
