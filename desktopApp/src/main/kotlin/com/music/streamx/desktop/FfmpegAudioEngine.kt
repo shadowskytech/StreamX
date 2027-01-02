@@ -371,7 +371,15 @@ class FfmpegAudioEngine(
             val bundled = File(resDir, binName)
             if (bundled.isFile) {
                 if (!isWindows && !bundled.canExecute()) bundled.setExecutable(true)
-                return bundled.absolutePath
+                if (isWindows || bundled.canExecute()) return bundled.absolutePath
+                // Read-only AppImage mounts cannot chmod; stage once into writable user cache.
+                val cachedBin = File(DesktopStore.cacheDir, "bin/$binName")
+                if (!cachedBin.isFile || cachedBin.length() != bundled.length()) {
+                    cachedBin.parentFile?.mkdirs()
+                    bundled.copyTo(cachedBin, overwrite = true)
+                }
+                cachedBin.setExecutable(true)
+                if (cachedBin.canExecute()) return cachedBin.absolutePath
             }
         }
         val pathEntries = System.getenv("PATH").orEmpty().split(File.pathSeparatorChar)
