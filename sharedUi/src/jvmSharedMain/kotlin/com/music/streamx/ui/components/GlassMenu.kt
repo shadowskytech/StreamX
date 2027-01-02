@@ -285,7 +285,7 @@ fun GlassMenu(
     if (haze != null || frost != null) {
         androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) { body(true) }
     } else {
-        Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) { body(false) }
+        Dialog(onDismissRequest = close, properties = glassMenuDialogProperties()) { body(false) }
     }
 }
 
@@ -297,6 +297,8 @@ private fun Modifier.graphicsLayerCompat(p: Float, pivotX: Float, pivotY: Float)
         transformOrigin = TransformOrigin(pivotX, pivotY)
     },
 )
+
+internal expect fun glassMenuDialogProperties(): DialogProperties
 
 /** Whether the window itself frosts what's under the pane. */
 internal expect fun frostedWindow(): Boolean

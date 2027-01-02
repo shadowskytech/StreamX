@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 
 /**
@@ -67,3 +68,6 @@ internal actual fun GlassMenuWindow(dark: Boolean, blurScreen: Boolean, x: Int, 
 }
 
 internal actual fun frostedWindow(): Boolean = Build.VERSION.SDK_INT >= 31
+
+internal actual fun glassMenuDialogProperties(): DialogProperties =
+    DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
