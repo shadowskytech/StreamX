@@ -640,6 +640,11 @@ class PlaybackService : MediaLibraryService() {
 
     /** When the current track was chosen, for the time-to-first-audio log. */
     private var trackSelectedAt: Long? = null
+    private var firstAudioAtMs: Long? = null
+    private var firstAudioMediaId: String? = null
+    private var firstAudioInterrupted = false
+    private var bufferingSinceMs: Long? = null
+    private var lastPreferredDeviceId: Int? = null
 
     /**
      * The last track that actually made a sound, which is how [recoverFrom]
@@ -856,6 +861,8 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            val currentId = exoPlayer.currentMediaItem?.mediaId
+            val nowMs = SystemClock.elapsedRealtime()
             // The only number that describes what a listener actually
             // waits through. Every other timing in this app measures one
             // leg of getting a track started — a resolve, a client walk, an
@@ -867,19 +874,41 @@ class PlaybackService : MediaLibraryService() {
                 trackSelectedAt?.let {
                     TrackLog.d(
                         "StreamX",
-                        "TIMING first audio: ${SystemClock.elapsedRealtime() - it}ms since track selected",
-                        about = exoPlayer.currentMediaItem?.mediaId,
+                        "TIMING first audio: ${nowMs - it}ms since track selected",
+                        about = currentId,
                     )
                     trackSelectedAt = null
+                    firstAudioAtMs = nowMs
+                    firstAudioMediaId = currentId
+                    firstAudioInterrupted = false
+                }
+                if (firstAudioInterrupted && currentId == firstAudioMediaId) {
+                    val elapsed = firstAudioAtMs?.let { nowMs - it }
+                    TrackLog.i(
+                        "BLIP",
+                        "playback resumed ${elapsed}ms after first audio (pos=${exoPlayer.currentPosition}ms)",
+                        about = currentId,
+                    )
+                    firstAudioInterrupted = false
                 }
                 // Sound is out of the speaker, so whatever happens to this track
                 // from here is a failure mid-song. Also the one thing that can
                 // say the queue is not simply unplayable end to end.
-                audibleMediaId = exoPlayer.currentMediaItem?.mediaId
+                audibleMediaId = currentId
                 consecutiveErrorSkips = 0
                 // A recovery seek may stay in the same item and fire no
                 // transition. Do not mistake a later manual replay for it.
                 retryingMediaId = null
+            } else if (currentId != null && currentId == firstAudioMediaId) {
+                val elapsed = firstAudioAtMs?.let { nowMs - it }
+                if (elapsed != null && elapsed in 0..10_000L) {
+                    firstAudioInterrupted = true
+                    TrackLog.w(
+                        "BLIP",
+                        "playback paused ${elapsed}ms after first audio (state=${exoPlayer.playbackState}, playWhenReady=${exoPlayer.playWhenReady}, pos=${exoPlayer.currentPosition}ms, buf=${exoPlayer.bufferedPosition}ms)",
+                        about = currentId,
+                    )
+                }
             }
             if (isPlaying) registerCurrentPlay()
             // Nothing to read ahead for while paused, and a pause is often
@@ -1054,6 +1083,28 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            when (state) {
+                Player.STATE_BUFFERING -> {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    bufferingSinceMs = nowMs
+                    val sinceFirst = firstAudioAtMs?.let { nowMs - it }
+                    TrackLog.d(
+                        "BLIP",
+                        "STATE_BUFFERING pos=${exoPlayer.currentPosition}ms buf=${exoPlayer.bufferedPosition}ms sinceFirst=${sinceFirst}ms",
+                        about = exoPlayer.currentMediaItem?.mediaId,
+                    )
+                }
+                Player.STATE_READY -> {
+                    bufferingSinceMs?.let { started ->
+                        bufferingSinceMs = null
+                        TrackLog.d(
+                            "BLIP",
+                            "STATE_READY after ${SystemClock.elapsedRealtime() - started}ms buffering (pos=${exoPlayer.currentPosition}ms, buf=${exoPlayer.bufferedPosition}ms)",
+                            about = exoPlayer.currentMediaItem?.mediaId,
+                        )
+                    }
+                }
+            }
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry, so no transition will ever close the last
@@ -1177,7 +1228,7 @@ class PlaybackService : MediaLibraryService() {
             applySpatialAudioEnabled()
             publishNerdStats()
             currentAudioInputFormat = format
-            applyOutputRoute()
+            applyOutputRoute("format_changed")
         }
 
         /**
@@ -3493,7 +3544,12 @@ class PlaybackService : MediaLibraryService() {
         // and an armed timer would sit there until some unrelated buffering
         // blip tripped it, reporting a wait of seconds for a track that started
         // instantly. Measured one at 16871ms.
-        trackSelectedAt = if (alreadyAudible) null else SystemClock.elapsedRealtime()
+        val nowMs = SystemClock.elapsedRealtime()
+        trackSelectedAt = if (alreadyAudible) null else nowMs
+        firstAudioAtMs = if (alreadyAudible) nowMs else null
+        firstAudioMediaId = if (alreadyAudible) mediaItem?.mediaId else null
+        firstAudioInterrupted = false
+        bufferingSinceMs = null
         if (alreadyAudible) {
             TrackLog.d(
                 "StreamX",
@@ -6391,11 +6447,13 @@ class PlaybackService : MediaLibraryService() {
      * API. This does not bypass the system USB driver: it intentionally lets
      * Android negotiate only formats the connected DAC actually advertises.
      */
-    private fun applyOutputRoute() {
+    private fun applyOutputRoute(reason: String = "update") {
         val manager = audioManager ?: return
         val usb = preferredUsbDevice()
         val chosen = AudioRouting.infoFor(manager, AudioRouting.selectedId.value)
         val preferred = chosen ?: usb.takeIf { AppSettings.preferUsbDac.value }
+        val preferredChanged = preferred?.id != lastPreferredDeviceId
+        lastPreferredDeviceId = preferred?.id
         eachPlayer { it.setPreferredAudioDevice(preferred) }
 
         val activeDevice = resolveActiveOutputDevice()
@@ -6407,6 +6465,13 @@ class PlaybackService : MediaLibraryService() {
         val sampleRate = format?.sampleRate?.takeIf { it > 0 }
             ?: measured?.sampleRateHz?.takeIf { it > 0 }
             ?: lastReportedSampleRateHz()
+        if (reason == "format_changed" || preferredChanged) {
+            TrackLog.d(
+                "AUDIO_OUT",
+                "applyOutputRoute($reason) route=$routeKind preferred=${preferred?.id} active=${activeDevice?.id} rate=$sampleRate",
+                about = audioFormatFor,
+            )
+        }
         val channels = format?.channelCount?.takeIf { it > 0 }
             ?: measured?.channels?.takeIf { it > 0 }
             ?: lastReportedChannelCount()
