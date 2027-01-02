@@ -24,8 +24,8 @@ dependencies {
     implementation(project(":shared"))
     implementation(project(":sharedUi"))
     implementation(compose.desktop.currentOs)
-    implementation(compose.material3)
-    implementation(compose.materialIconsExtended)
+    implementation("org.jetbrains.compose.material3:material3:1.7.3")
+    implementation("org.jetbrains.compose.material:material-icons-extended:1.7.3")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.0.4")
