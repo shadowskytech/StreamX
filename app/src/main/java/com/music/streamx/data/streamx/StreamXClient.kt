@@ -1,12 +1,19 @@
 package com.music.streamx.data.streamx
 
+import android.os.Build
+import com.music.streamx.BuildConfig
 import com.music.streamx.data.Http
 import com.music.streamx.data.model.*
 import com.music.streamx.data.sources.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -15,7 +22,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -451,6 +461,128 @@ class StreamXClient(
         request(listOf("me", "playlists", identity(id).second), method = "PATCH", body = buildJsonObject { put("name", name) })
     }
     suspend fun deletePlaylist(id: String) { request(listOf("me", "playlists", identity(id).second), method = "DELETE") }
+
+    internal fun postPhoneLogs(payloadJson: String): Int {
+        val target = url(listOf("logs", "phone"))
+        val builder = Request.Builder()
+            .url(target)
+            .header("Accept", "application/json")
+            .post(payloadJson.toRequestBody("application/json".toMediaType()))
+        headers().forEach { (key, value) -> builder.header(key, value) }
+        return http.newCall(builder.build()).execute().use { it.code }
+    }
+}
+
+/**
+ * Buffers playback diagnostic lines and forwards small batches to the active
+ * StreamX server's authenticated `POST /logs/phone` endpoint when available,
+ * backing off cleanly if unauthenticated, unimplemented, or offline.
+ */
+internal object StreamXRemoteLog {
+    private val ALLOWED_TAGS = setOf("BLIP", "AUDIO_OUT", "DECODE", "StreamX")
+    private const val MAX_QUEUED = 80
+    private const val MAX_BATCH = 40
+    private const val MAX_MSG_CHARS = 400
+    private const val FLUSH_DEBOUNCE_MS = 2_500L
+
+    private class Entry(val at: Long, val level: String, val tag: String, val track: String?, val msg: String)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pending = ArrayDeque<Entry>()
+    private val lock = Any()
+    private val unsupportedEndpoints = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var unauthorizedToken: String? = null
+    private var flushJob: Job? = null
+
+    fun record(level: Char, tag: String, message: String, about: String?) {
+        if (tag !in ALLOWED_TAGS) return
+        val server = activeServer() ?: return
+        if (server.baseUrl in unsupportedEndpoints) return
+        val session = authenticatedSession(server) ?: return
+        if (session.token == unauthorizedToken) return
+        val entry = Entry(
+            at = System.currentTimeMillis(),
+            level = level.toString(),
+            tag = tag,
+            track = about?.takeIf { it.isNotBlank() },
+            msg = message.take(MAX_MSG_CHARS),
+        )
+        synchronized(lock) {
+            pending.addLast(entry)
+            while (pending.size > MAX_QUEUED) pending.removeFirst()
+            if (flushJob?.isActive != true) {
+                flushJob = scope.launch {
+                    delay(FLUSH_DEBOUNCE_MS)
+                    flushLoop()
+                }
+            }
+        }
+    }
+
+    private fun activeServer(): SourceConfig? =
+        SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.STREAMX && it.enabled && it.isComplete }
+
+    private fun authenticatedSession(server: SourceConfig): StreamXAccountSession? =
+        StreamXSession.state.value.takeIf { it.endpoint == server.baseUrl && it.token.isNotBlank() }
+
+    private fun flushLoop() {
+        val clock = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+        while (true) {
+            val server = activeServer()
+            val session = server?.let(::authenticatedSession)
+            if (server == null || server.baseUrl in unsupportedEndpoints || session == null || session.token == unauthorizedToken) {
+                synchronized(lock) {
+                    pending.clear()
+                    flushJob = null
+                }
+                return
+            }
+            val batch = synchronized(lock) {
+                if (pending.isEmpty()) {
+                    flushJob = null
+                    return
+                }
+                buildList(minOf(MAX_BATCH, pending.size)) {
+                    repeat(minOf(MAX_BATCH, pending.size)) { add(pending.removeFirst()) }
+                }
+            }
+            val payload = buildJsonObject {
+                put("device", "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(64))
+                put("app_version", BuildConfig.VERSION_NAME.take(32))
+                batch.lastOrNull()?.track?.let { put("track_id", it.take(64)) }
+                put("lines", buildJsonArray {
+                    batch.forEach { entry ->
+                        val trackPart = entry.track?.let { " [$it]" }.orEmpty()
+                        add(JsonPrimitive("${clock.format(Date(entry.at))} ${entry.level}/${entry.tag}$trackPart ${entry.msg}"))
+                    }
+                })
+            }.toString()
+            val code = runCatching {
+                StreamXClient(server, session).postPhoneLogs(payload)
+            }.getOrNull()
+            if (code == 401) {
+                unauthorizedToken = session.token
+                synchronized(lock) {
+                    pending.clear()
+                    flushJob = null
+                }
+                return
+            }
+            if (code == 404 || code == 405 || code == 410) {
+                unsupportedEndpoints.add(server.baseUrl)
+                synchronized(lock) {
+                    pending.clear()
+                    flushJob = null
+                }
+                return
+            }
+            if (code == null || code >= 500) {
+                synchronized(lock) { flushJob = null }
+                return
+            }
+        }
+    }
 }
 
 private fun JsonObject.text(key: String): String = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()

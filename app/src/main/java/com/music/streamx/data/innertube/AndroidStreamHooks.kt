@@ -14,6 +14,7 @@ import com.music.streamx.data.settings.AppSettings
 import com.music.streamx.data.sources.SourceKind
 import com.music.streamx.data.sources.SourceRegistry
 import com.music.streamx.data.sources.SourceResolver
+import com.music.streamx.data.streamx.StreamXRemoteLog
 
 /**
  * The phone's answers to what the shared stream resolution asks of its
@@ -35,6 +36,7 @@ object AndroidStreamHooks {
                 }
             }
         }
+        TrackLog.remoteSink = StreamXRemoteLog::record
         TrackLog.sourcesLine = {
             "sources: substitution=${SourceResolver.canSubstituteForYouTube()} " +
                 "request=${SourceResolver.requestForNow()}"

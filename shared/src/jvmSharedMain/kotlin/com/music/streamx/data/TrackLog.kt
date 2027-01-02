@@ -63,6 +63,10 @@ object TrackLog {
     @Volatile
     var echo: ((level: Char, tag: String, message: String, error: Throwable?) -> Unit)? = null
 
+    /** Optional batched forwarder for playback diagnostics (non-blocking). */
+    @Volatile
+    var remoteSink: ((level: Char, tag: String, message: String, about: String?) -> Unit)? = null
+
     /** The exported header's line on which sources may stand in for YouTube, where there is one. */
     @Volatile
     var sourcesLine: () -> String? = { null }
@@ -78,34 +82,23 @@ object TrackLog {
     // reads it (see the class doc), so a release build skips straight to
     // record(), which is what Copy Log actually depends on.
 
-    fun d(tag: String, message: String, about: String? = working.get()) {
-        echo?.invoke('D', tag, message, null)
-        record('D', message, about)
-    }
+    fun d(tag: String, message: String, about: String? = working.get()) = emit('D', tag, message, null, about)
 
-    fun i(tag: String, message: String, about: String? = working.get()) {
-        echo?.invoke('I', tag, message, null)
-        record('I', message, about)
-    }
+    fun i(tag: String, message: String, about: String? = working.get()) = emit('I', tag, message, null, about)
 
-    fun w(tag: String, message: String, about: String? = working.get()) {
-        echo?.invoke('W', tag, message, null)
-        record('W', message, about)
-    }
+    fun w(tag: String, message: String, about: String? = working.get()) = emit('W', tag, message, null, about)
 
-    fun w(tag: String, message: String, error: Throwable, about: String? = working.get()) {
-        echo?.invoke('W', tag, message, error)
-        record('W', "$message\n${error.stackTraceToString()}", about)
-    }
+    fun w(tag: String, message: String, error: Throwable, about: String? = working.get()) = emit('W', tag, message, error, about)
 
-    fun e(tag: String, message: String, about: String? = working.get()) {
-        echo?.invoke('E', tag, message, null)
-        record('E', message, about)
-    }
+    fun e(tag: String, message: String, about: String? = working.get()) = emit('E', tag, message, null, about)
 
-    fun e(tag: String, message: String, error: Throwable, about: String? = working.get()) {
-        echo?.invoke('E', tag, message, error)
-        record('E', "$message\n${error.stackTraceToString()}", about)
+    fun e(tag: String, message: String, error: Throwable, about: String? = working.get()) = emit('E', tag, message, error, about)
+
+    private fun emit(level: Char, tag: String, message: String, error: Throwable?, about: String?) {
+        echo?.invoke(level, tag, message, error)
+        val body = if (error == null) message else "$message\n${error.stackTraceToString()}"
+        remoteSink?.invoke(level, tag, body, about)
+        record(level, body, about)
     }
 
     // ── Whose line is it ────────────────────────────────────────────────────
