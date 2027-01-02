@@ -965,7 +965,17 @@ object AudioCache {
                         if (pendingQueue.firstOrNull() != headItem.mediaId) return@launch
                         val sourceUri = headItem.playbackUri
                             ?: Uri.parse(SourceRegistry.trackUri(headSource.first, headSource.second))
-                        fetch(keyFactory.buildCacheKey(DataSpec(sourceUri)), sourceUri, 0, PRELOAD_BYTES)
+                        val cacheKey = keyFactory.buildCacheKey(DataSpec(sourceUri))
+                        fetch(cacheKey, sourceUri, 0, PRELOAD_BYTES)
+                        fetchWhole(
+                            mediaId = headItem.mediaId,
+                            cacheKey = cacheKey,
+                            uri = sourceUri,
+                            resolveLength = {
+                                ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+                                    .takeIf { it > 0L }
+                            },
+                        )
                     }
                 }
                 if (videoIds.isNotEmpty()) {
@@ -1094,7 +1104,12 @@ object AudioCache {
      * ahead and the player now owns this track — so there is no point hammering
      * it. A few spaced retries cover the hand-over, and then it is left alone.
      */
-    private suspend fun fetchWhole(videoId: String) {
+    private suspend fun fetchWhole(
+        mediaId: String,
+        cacheKey: String = mediaId,
+        uri: Uri = Uri.parse("streamx://watch?v=$mediaId"),
+        resolveLength: suspend () -> Long? = { StreamResolver.contentLength(mediaId) },
+    ) {
         repeat(MAX_ATTEMPTS) {
             // The race this retry loop exists to cover is the *queue's own*:
             // cancelling [job] tells a blocking network read to stop, but that
@@ -1103,23 +1118,28 @@ object AudioCache {
             // into asking for it again by the time [prefetchQueue] has moved
             // this track's job on to a different one. Re-checking here is
             // what makes that overlap cost one interrupted read instead of
-            // up to four full ones: once this videoId is no longer the track
+            // up to four full ones: once this mediaId is no longer the track
             // [pendingQueue] actually wants read ahead, every further attempt
             // is spent on a track something else now owns, and asking again
             // in five seconds would only be wrong for longer.
-            if (pendingQueue.firstOrNull() != videoId) {
-                TrackLog.d(TAG, "$videoId is no longer the read-ahead target; stopping", about = videoId)
+            if (pendingQueue.firstOrNull() != mediaId) {
+                TrackLog.d(TAG, "$mediaId is no longer the read-ahead target; stopping", about = mediaId)
                 return
             }
-            if (cacheWholeOnce(videoId)) return
+            if (cacheWholeOnce(mediaId, cacheKey, uri, resolveLength)) return
             delay(RETRY_DELAY_MS)
         }
-        TrackLog.d(TAG, "stopped short of caching $videoId in full", about = videoId)
+        TrackLog.d(TAG, "stopped short of caching $mediaId in full", about = mediaId)
     }
 
-    /** @return true once every range of [videoId] is on disk. */
-    private suspend fun cacheWholeOnce(videoId: String): Boolean {
-        val total = runCatching { StreamResolver.contentLength(videoId) }.getOrNull()
+    /** @return true once every range of [mediaId] is on disk. */
+    private suspend fun cacheWholeOnce(
+        mediaId: String,
+        cacheKey: String,
+        uri: Uri,
+        resolveLength: suspend () -> Long?,
+    ): Boolean {
+        val total = runCatching { resolveLength() }.getOrNull()?.takeIf { it > 0L }
             ?: return false
 
         var position = 0L
@@ -1128,15 +1148,15 @@ object AudioCache {
             // to need several chunks can lose the race partway through one,
             // and a queue change mid-pass is exactly the "the player has it
             // now" case the guard in [fetchWhole] exists for.
-            if (pendingQueue.firstOrNull() != videoId) return false
+            if (pendingQueue.firstOrNull() != mediaId) return false
             val length = minOf(CHUNK_BYTES, total - position)
-            if (cache.getCachedBytes(videoId, position, length) < length) {
-                fetch(videoId, position, length)
+            if (cache.getCachedBytes(cacheKey, position, length) < length) {
+                fetch(cacheKey, uri, position, length)
                 // Written nowhere means the entry is held elsewhere; the rest
                 // of this pass would be just as wasted. See [fetch] for why
                 // this can be true even though the fetch just above returned
                 // without error.
-                if (cache.getCachedBytes(videoId, position, length) < length) return false
+                if (cache.getCachedBytes(cacheKey, position, length) < length) return false
             }
             position += length
         }
